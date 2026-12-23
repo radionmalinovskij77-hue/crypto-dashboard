@@ -32,46 +32,145 @@ st.set_page_config(
     initial_sidebar_state="expanded",
 )
 
-BINANCE_KLINES_URL = "https://api.binance.com/api/v3/klines"
+BINANCE_KLINES_URL = "https://data-api.binance.vision/api/v3/klines"
+KRAKEN_OHLC_URL = "https://api.kraken.com/0/public/OHLC"
+COINGECKO_OHLC_URL = "https://api.coingecko.com/api/v3"
 
 
 # ----------------------------------------------------------------------
 # Работа с данными (публичный REST API Binance, только чтение)
 # ----------------------------------------------------------------------
 def fetch_klines(symbol: str, interval: str, limit: int) -> pd.DataFrame:
-    """
-    Загрузка历史ных свечей с публичного API Binance.
-    Не требует API-ключа. Возвращает DataFrame со стандартными колонками OHLCV.
-    """
-    params = {
-        "symbol": symbol.upper(),
-        "interval": interval,
-        "limit": int(limit),
-    }
-    response = requests.get(BINANCE_KLINES_URL, params=params, timeout=30)
-    response.raise_for_status()
-    raw = response.json()
+    """Загружает свечи из Binance, затем пробует Kraken и CoinGecko."""
+    params = {"symbol": symbol.upper(), "interval": interval, "limit": int(limit)}
+    errors = []
 
-    # Binance при ошибочном тикере возвращает dict с кодом ошибки, а не список
-    if not isinstance(raw, list) or len(raw) == 0:
-        raise ValueError(f"Binance API вернул некорректный ответ: {raw}")
+    try:
+        response = requests.get(BINANCE_KLINES_URL, params=params, timeout=30)
+        response.raise_for_status()
+        raw = response.json()
+        if not isinstance(raw, list) or not raw:
+            raise ValueError(f"Binance API вернул некорректный ответ: {raw}")
 
-    df = pd.DataFrame(
-        raw,
-        columns=[
-            "open_time", "open", "high", "low", "close", "volume",
-            "close_time", "quote_asset_volume", "number_of_trades",
-            "taker_buy_base_asset_volume", "taker_buy_quote_asset_volume", "ignore",
-        ],
-    )
+        df = pd.DataFrame(
+            raw,
+            columns=[
+                "open_time", "open", "high", "low", "close", "volume",
+                "close_time", "quote_asset_volume", "number_of_trades",
+                "taker_buy_base_asset_volume", "taker_buy_quote_asset_volume", "ignore",
+            ],
+        )
+        df["open_time"] = pd.to_datetime(df["open_time"], unit="ms", utc=True)
+        df.attrs["source"] = "Binance"
+    except Exception as exc:
+        errors.append(f"Binance: {exc}")
+        df = pd.DataFrame()
 
-    df["open_time"] = pd.to_datetime(df["open_time"], unit="ms", utc=True)
-    df["close_time"] = pd.to_datetime(df["close_time"], unit="ms", utc=True)
+    if df.empty:
+        try:
+            df = fetch_kraken_ohlc(symbol, interval, limit)
+            df.attrs["source"] = "Kraken"
+        except Exception as exc:
+            errors.append(f"Kraken: {exc}")
+            df = pd.DataFrame()
+
+    if df.empty:
+        try:
+            df = fetch_coingecko_ohlc(symbol, interval, limit)
+            df.attrs["source"] = "CoinGecko"
+        except Exception as exc:
+            errors.append(f"CoinGecko: {exc}")
+
+    if df.empty:
+        raise RuntimeError("Не удалось загрузить свечи ни из одного источника. " + "; ".join(errors))
 
     numeric_cols = ["open", "high", "low", "close", "volume"]
     for col in numeric_cols:
         df[col] = pd.to_numeric(df[col], errors="coerce")
 
+    df = df.dropna(subset=numeric_cols).tail(limit).copy()
+    if df.empty:
+        raise RuntimeError("Источники вернули данные без корректных числовых значений.")
+    return df[["open_time", "open", "high", "low", "close", "volume"]]
+
+
+def split_symbol(symbol: str):
+    symbol = symbol.upper()
+    for quote in ("USDT", "USDC", "FDUSD", "BUSD", "EUR", "USD", "BTC", "ETH"):
+        if symbol.endswith(quote) and len(symbol) > len(quote):
+            return symbol[:-len(quote)], quote
+    raise ValueError(f"Не удалось определить базовую и котируемую валюту для {symbol}")
+
+
+def fetch_kraken_ohlc(symbol: str, interval: str, limit: int) -> pd.DataFrame:
+    base, quote = split_symbol(symbol)
+    kraken_quote = "USD" if quote in ("USDT", "USDC", "USD") else quote
+    kraken_base = "XBT" if base == "BTC" else base
+    interval_map = {
+        "1m": 1, "3m": 5, "5m": 5, "15m": 15, "30m": 30,
+        "1h": 60, "2h": 240, "4h": 240, "6h": 240,
+        "8h": 240, "12h": 1440, "1d": 1440,
+    }
+    response = requests.get(
+        KRAKEN_OHLC_URL,
+        params={"pair": f"{kraken_base}{kraken_quote}", "interval": interval_map.get(interval, 60)},
+        timeout=30,
+    )
+    response.raise_for_status()
+    payload = response.json()
+    if payload.get("error"):
+        raise ValueError(", ".join(payload["error"]))
+
+    result = payload.get("result", {})
+    ohlc_key = next((key for key in result if key != "last"), None)
+    if not ohlc_key:
+        raise ValueError("Kraken не вернул массив свечей")
+
+    rows = result[ohlc_key][-limit:]
+    df = pd.DataFrame(rows, columns=["time", "open", "high", "low", "close", "vwap", "volume", "count"])
+    df["open_time"] = pd.to_datetime(pd.to_numeric(df["time"]), unit="s", utc=True)
+    return df[["open_time", "open", "high", "low", "close", "volume"]]
+
+
+COINGECKO_IDS = {
+    "BTC": "bitcoin", "ETH": "ethereum", "SOL": "solana",
+    "BNB": "binancecoin", "XRP": "ripple", "ADA": "cardano",
+    "DOGE": "dogecoin", "DOT": "polkadot", "AVAX": "avalanche-2",
+    "LINK": "chainlink", "LTC": "litecoin", "XLM": "stellar",
+    "ATOM": "cosmos", "UNI": "uniswap", "MATIC": "matic-network",
+    "NEAR": "near",
+}
+
+
+def fetch_coingecko_ohlc(symbol: str, interval: str, limit: int) -> pd.DataFrame:
+    base, quote = split_symbol(symbol)
+    coin_id = COINGECKO_IDS.get(base)
+    if not coin_id:
+        raise ValueError(f"CoinGecko fallback не настроен для {base}")
+
+    vs_currency = "usd" if quote in ("USDT", "USDC", "FDUSD", "BUSD", "USD") else quote.lower()
+    minutes = {
+        "1m": 1, "3m": 3, "5m": 5, "15m": 15, "30m": 30,
+        "1h": 60, "2h": 120, "4h": 240, "6h": 360,
+        "8h": 480, "12h": 720, "1d": 1440,
+    }.get(interval, 60)
+    estimated_days = min(365, max(1, (limit * minutes + 1439) // 1440))
+    allowed_days = [1, 7, 14, 30, 90, 180, 365]
+    days = min(allowed_days, key=lambda value: abs(value - estimated_days))
+
+    response = requests.get(
+        f"{COINGECKO_OHLC_URL}/coins/{coin_id}/ohlc",
+        params={"vs_currency": vs_currency, "days": days},
+        timeout=30,
+    )
+    response.raise_for_status()
+    raw = response.json()
+    if not isinstance(raw, list) or not raw:
+        raise ValueError("CoinGecko не вернул массив OHLC")
+
+    df = pd.DataFrame(raw, columns=["timestamp", "open", "high", "low", "close"])
+    df["open_time"] = pd.to_datetime(pd.to_numeric(df["timestamp"]), unit="ms", utc=True)
+    df["volume"] = 0.0
     return df[["open_time", "open", "high", "low", "close", "volume"]]
 
 
@@ -362,7 +461,8 @@ def build_plotly_chart(df: pd.DataFrame, signals: pd.DataFrame, symbol: str, loo
 def main():
     st.title("📈 Crypto Research Dashboard — образовательный бэктестинг и мониторинг")
     st.markdown(
-        "Режим **только чтение**. Исторические и текущие данные с публичного API Binance. "
+        "Режим **только чтение**. Исторические и текущие данные загружаются с Binance, "
+        "с резервными публичными источниками Kraken и CoinGecko. "
         "Не подключается к кошелькам и не отправляет ордера."
     )
 
@@ -394,6 +494,7 @@ def main():
     try:
         with st.spinner(f"Загрузка {limit} свечей для {symbol}..."):
             df_raw = fetch_klines(symbol, interval, limit)
+        st.caption(f"Источник данных: {df_raw.attrs.get('source', 'неизвестен')}")
 
         if df_raw.empty or len(df_raw) < 50:
             st.error("Недостаточно данных. Проверьте тикер или таймфрейм.")
